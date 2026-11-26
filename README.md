@@ -16,6 +16,7 @@ Both codeunits have the same API. The profile is `General` (any file, the defaul
 column-oriented table exports).
 
 ```al
+Zstd.IsZstd(InStr) : Boolean
 Zstd.Compress(InStr, OutStr, Enum::"TOO ZSTD Level"::Medium [, Enum::"TOO ZSTD Profile"::ColumnData]);
 Zstd.Decompress(ZInStr, OutStr);
 Brotli.Compress(InStr, OutStr, Enum::"TOO Brotli Level"::Heavy [, Enum::"TOO Brotli Profile"::ColumnData]);
@@ -46,13 +47,9 @@ environment (on the BC profile of a Brotli roundtrip, BC ran at ~0.85x this mode
 
 | | Encode Fast | Encode Medium | Encode Heavy | Decode |
 |---|---|---|---|---|
-| zstd | ~185 ms | ~435 ms | ~525 ms | ~65-70 ms |
+| zstd | ~175 ms | ~405 ms | ~495 ms | ~45-55 ms |
 | Brotli | ~230 ms | ~475 ms | ~565 ms | ~80-90 ms |
 
-- **zstd:** its frames open in Windows Explorer and the zstd CLI.
-- **Brotli:** 2-5 points smaller, most of all on binary and structured data, because it codes each literal with the
-  context of the 2 previous bytes. It encodes ~10 % slower than zstd (~20 % at Fast) and decodes ~25 % slower. Its streams open with .NET
-  `BrotliStream`, browsers and the brotli CLI.
 - Every level is slower than GZip: these codecs trade speed for size.
 
 ## Limits and design notes
