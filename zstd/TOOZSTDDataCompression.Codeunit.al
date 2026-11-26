@@ -39,13 +39,25 @@
     - Compress appends 4 guard chars to InText (InLen unchanged) : match loops compare past BlockEnd by up to 4 chars
       instead of testing a flag ; match extension = 16 by 4 bytes per test, 64-byte bulk, 256-byte bulk after a 64 hit,
       4 bytes per test.
-      Micro bench (codeunit "TOO ZSTD Micro Bench") : a statement / branch costs more than integer math, Substring
-      compare 16 B 76 ns, 64 B 149 ns, 256 B 194 ns ; global and local scalars cost the same.
 */
-codeunit 51150 "TOO ZSTD Data Compression"
+codeunit 51161 "TOO ZSTD Data Compression"
 {
     Access = Public;
     SingleInstance = true;
+
+
+    procedure IsZstd(var Source: InStream): Boolean
+    var
+        B: array[4] of Byte;
+        i: Integer;
+    begin
+        for i := 1 to 4 do
+            if Source.Read(B[i]) <> 1 then
+                exit(false);
+        if (B[1] = 40) and (B[2] = 181) and (B[3] = 47) and (B[4] = 253) then // 28 B5 2F FD
+            exit(true);
+        exit((B[1] div 16 = 5) and (B[2] = 42) and (B[3] = 77) and (B[4] = 24)); // skippable 5x 2A 4D 18
+    end;
 
     var
         // ---------- Shared by Compress and Decompress ----------
@@ -67,6 +79,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
         MLBase: array[53] of Integer;
         MLBits: array[53] of Integer;
         Pow2B: array[64] of BigInteger; // Pow2B[K + 1] = 2^K
+        Pow2I: array[31] of Integer; // Pow2I[K + 1] = 2^K : 32-bit division (cheaper than BigInteger, no conversion)
         TablesReady: Boolean;
         NormCount: array[256] of Integer; // [S + 1]
         // ---------- Decompress ----------
@@ -87,6 +100,9 @@ codeunit 51150 "TOO ZSTD Data Compression"
         HufTxt: array[2048] of Text[2]; // [U + 1] : the pair when it fits, else the single symbol (DecodeHufStream fast loop)
         HufNb: array[2048] of Integer; // bits of HufTxt
         HufCnt: array[2048] of Integer; // symbols of HufTxt (1 or 2)
+        // fast loop, container left-aligned on 62 bits : consuming the HufNb code bits of cell U is (C - HufTop) x HufMul
+        HufTop: array[2048] of BigInteger; // [U + 1] = the code bits of U at the top of the 62-bit container
+        HufMul: array[2048] of BigInteger; // [U + 1] = 2^HufNb
         HufMaxBits: Integer;
         HufValid: Boolean;
         Weights: array[256] of Integer; // [S + 1]
@@ -103,6 +119,10 @@ codeunit 51150 "TOO ZSTD Data Compression"
         DBase: array[2048] of Integer;
         DTableLog: array[4] of Integer;
         SymbolNext: array[256] of Integer;
+        // sequence cells (1 .. 1536 : LL, OF, ML) for ExecSequences, filled by FillSeqCells : one read per field
+        DNext: array[1536] of Integer; // absolute cell of the next state = slot base + DBase + 1 (+ the state bits)
+        DXBits: array[1536] of Integer; // extra bits of the cell's code : LL / ML bits, OF code
+        DXBase: array[1536] of BigInteger; // value base of the cell's code : LL / ML baseline, 2^OF code
         // ---------- Compress ----------
         BlockTB: TextBuilder; // compressed block body / bit writer target
         LitTB: TextBuilder; // literals of the current block
@@ -110,6 +130,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
         LitHist: array[256] of Integer; // [S + 1]
         HufLen: array[256] of Integer;
         HufCode: array[256] of Integer;
+        HufCodeMul: array[256] of BigInteger; // [S + 1] = 2^HufLen (EncodeHufStream : bit position as a multiplier)
         HufWeight: array[256] of Integer;
         HufMax: Integer;
         LeafSym: array[256] of Integer;
@@ -242,22 +263,13 @@ codeunit 51150 "TOO ZSTD Data Compression"
 
     /// <summary>Compresses Source into one zstd frame written to Target, with the General profile.</summary>
     procedure Compress(var Source: InStream; var Target: OutStream; Level: Enum "TOO ZSTD Level")
-    begin
-        Compress(Source, Target, Level, Enum::"TOO ZSTD Profile"::General);
-    end;
-
-    /// <summary>
-    /// Compresses Source into one zstd frame written to Target. Profile : General (any file) or ColumnData (column-oriented
-    /// table exports, the settings of the company data import / export tool).
-    /// </summary>
-    procedure Compress(var Source: InStream; var Target: OutStream; Level: Enum "TOO ZSTD Level"; Profile: Enum "TOO ZSTD Profile")
     var
         SingleSegment: Boolean;
     begin
         InitTables();
         InitLatin1();
         ReadInput(Source);
-        ApplyLevel(Level, Profile); // after ReadInput : the General profile depends on InLen
+        ApplyLevel(Level); // after ReadInput : the General profile depends on InLen
         // 4 guard chars past the input (InLen unchanged) : match loops read up to 4 chars past BlockEnd without a bound test
         InText += CharTbl[1] + CharTbl[1] + CharTbl[1] + CharTbl[1];
         // match tables : stale entries of earlier calls are negative after the PosBase shift ; clear only near overflow
@@ -399,6 +411,8 @@ codeunit 51150 "TOO ZSTD Data Compression"
         Pow2B[1] := 1;
         for I := 2 to 63 do
             Pow2B[I] := Pow2B[I - 1] * 2;
+        for I := 1 to 31 do
+            Pow2I[I] := Pow2B[I];
         ParseList(LLBaseTok, LLBase);
         ParseList(LLBitsTok, LLBits);
         ParseList(MLBaseTok, MLBase);
@@ -585,8 +599,14 @@ codeunit 51150 "TOO ZSTD Data Compression"
         if FrameWindow < BlockMax then
             BlockMax := FrameWindow;
 
-        // Frame start : empty window, repeat offsets 1 4 8, no table to repeat
+        // Frame start : empty window, repeat offsets 1 4 8, no table to repeat. One buffer chunk for the whole window
+        // (content size, at most the slide limit + a block) : OutTB.ToText(Pos, Len) walks chunks back from the end
         Clear(OutTB);
+        if FcsSize > 0 then
+            if ContentSize < FrameWindow + 4325376 then
+                OutTB.EnsureCapacity(ContentSize)
+            else
+                OutTB.EnsureCapacity(FrameWindow + 4325376);
         OutDropped := 0;
         Rep1 := 1;
         Rep2 := 4;
@@ -631,7 +651,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
             SlideWindow();
         until LastBlock;
 
-        // ponytail: checksum skipped, xxHash64 verification is stage 8
+        // checksum skipped, xxHash64 verification is stage 8
         if HasChecksum then
             SkipBytes(4);
         FrameSize := OutDropped + OutTB.Length();
@@ -813,12 +833,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
         S2: Integer;
         W: Integer;
         S: Integer;
-        U: Integer;
-        Len: Integer;
-        NB: Integer;
         B: Integer;
-        Start: Integer;
-        RankCount: array[12] of Integer;
     begin
         if InPos >= SectionEnd then
             Error(CorruptErr);
@@ -885,20 +900,39 @@ codeunit 51150 "TOO ZSTD Data Compression"
             Error(CorruptErr);
         NW += 1;
         Weights[NW] := W;
+        BuildHufTable(NW);
+    end;
 
-        // canonical table : weight 1 (longest codes) first, symbols in order inside a weight
+    /// <summary>
+    /// Decode tables from Weights[1 .. NW] and HufMaxBits (2 x 2048 cells per tree : its own procedure, loops first for
+    /// the JIT inlining budget).
+    /// </summary>
+    local procedure BuildHufTable(NW: Integer)
+    var
+        Rest: Integer;
+        W: Integer;
+        S: Integer;
+        U: Integer;
+        Len: Integer;
+        NB: Integer;
+        B: Integer;
+        Start: Integer;
+        RankCount: array[12] of Integer;
+    begin
+        // canonical table, always on 11 bits (window = 11 bits whatever HufMaxBits : the decoders peek with constants) :
+        // weight 1 (longest codes) first, symbols in order inside a weight, a code of NB bits fills 2^(11 - NB) cells
         for S := 1 to NW do
             if Weights[S] > 0 then
                 RankCount[Weights[S]] += 1;
         Start := 0;
         for W := 1 to HufMaxBits do begin
             RankStart[W] := Start;
-            Start += RankCount[W] * Pow2B[W];
+            Start += RankCount[W] * Pow2B[W] * Pow2B[12 - HufMaxBits];
         end;
         for S := 1 to NW do begin
             W := Weights[S];
             if W > 0 then begin
-                Len := Pow2B[W];
+                Len := Pow2B[W] * Pow2B[12 - HufMaxBits];
                 NB := HufMaxBits + 1 - W;
                 for U := RankStart[W] + 1 to RankStart[W] + Len do begin
                     HufChar[U] := CharTbl[S];
@@ -907,15 +941,16 @@ codeunit 51150 "TOO ZSTD Data Compression"
                 RankStart[W] += Len;
             end;
         end;
-        // pairs : after the 1st code (NB bits), the next window starts with the U's low (HufMaxBits - NB) bits ;
-        // the 2nd symbol is known when its code length fits in them (lookup with the unknown low bits at 0)
-        for U := 0 to Pow2B[HufMaxBits + 1] - 1 do begin
+        // pairs : after the 1st code (NB bits), the next window starts with the U's low (11 - NB) bits ; the 2nd symbol is
+        // known when its code length fits in them (lookup with the unknown low bits at 0). Fast loop cells : the code bits
+        // (top HufNb bits of U) at the top of a 62-bit container, and 2^HufNb
+        for U := 0 to 2047 do begin
             HufPairBits[U + 1] := 0;
             NB := HufBits[U + 1];
             HufTxt[U + 1] := HufChar[U + 1];
             HufNb[U + 1] := NB;
             HufCnt[U + 1] := 1;
-            Rest := HufMaxBits - NB;
+            Rest := 11 - NB;
             if Rest > 0 then begin
                 B := (U mod Pow2B[Rest + 1]) * Pow2B[NB + 1];
                 if HufBits[B + 1] <= Rest then begin
@@ -926,6 +961,8 @@ codeunit 51150 "TOO ZSTD Data Compression"
                     HufCnt[U + 1] := 2;
                 end;
             end;
+            HufTop[U + 1] := (U div Pow2B[12 - HufNb[U + 1]]) * Pow2B[63 - HufNb[U + 1]];
+            HufMul[U + 1] := Pow2B[HufNb[U + 1] + 1];
         end;
         HufValid := true;
     end;
@@ -941,6 +978,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
         Segment: Integer;
         P: Integer;
     begin
+        HufTB.EnsureCapacity(Size);
         if SingleStream then
             DecodeHufStream(HufTB, InPos, SectionEnd - InPos, Size, 1)
         else begin
@@ -967,37 +1005,51 @@ codeunit 51150 "TOO ZSTD Data Compression"
         LitText := HufTB.ToText();
     end;
 
-    /// <summary>Count symbols from one backward Huffman stream ; hot loop inline (peek HufMaxBits, consume the code length).</summary>
+    /// <summary>Count symbols from one backward Huffman stream ; hot loop inline (peek 11 bits, consume the code length).</summary>
     local procedure DecodeHufStream(var HufTB: TextBuilder; Start: Integer; Size: Integer; Count: Integer; StreamNo: Integer)
     var
         C: Integer;
         Idx: Integer;
+        I1: Integer;
+        I2: Integer;
+        I3: Integer;
+        I4: Integer;
         NB: Integer;
         Sh: Integer;
         I: Integer;
     begin
         BitInitBack(Start, Size);
         I := 1;
-        // fast loop : 2 lookups per refill test (<= 2 x 11 bits), 4 bytes per refill, no trim of the container per code
-        // (a code is read at bit BrAvail from the bottom : div + mod), <= 4 symbols per loop. It stops 4 bytes before the
-        // stream start and 3 symbols before Count ; the careful loop below ends the stream
-        while (I + 3 <= Count) and (BrPos - 3 >= BrStart) do begin
-            if BrAvail < 22 then begin
-                BrContainer := (BrContainer mod Pow2B[BrAvail + 1]) * 4294967296L + InText[BrPos] * 16777216L + InText[BrPos - 1] * 65536 +
-                    InText[BrPos - 2] * 256 + InText[BrPos - 3];
+        // fast loop, no division : the container is left-aligned on 62 bits (the next bit to read is bit 61), so a cell is
+        // the top 11 bits (div by a constant) and consuming its code is (C - HufTop) x HufMul (no mask). 4 cells per loop
+        // (<= 8 literals) in one Append, a 4-byte refill when <= 30 bits are left (then >= 31 : 2 cells of <= 11 bits).
+        // It stops 8 bytes before the stream start and 7 symbols before Count ; the careful loop below ends the stream
+        BrContainer := BrContainer * Pow2B[63 - BrAvail];
+        while (I + 7 <= Count) and (BrPos - 7 >= BrStart) do begin
+            if BrAvail <= 30 then begin
+                BrContainer += (InText[BrPos] * 16777216L + InText[BrPos - 1] * 65536 + InText[BrPos - 2] * 256 + InText[BrPos - 3]) * Pow2B[31 - BrAvail];
                 BrPos -= 4;
                 BrAvail += 32;
             end;
-            Idx := (BrContainer div Pow2B[BrAvail - HufMaxBits + 1]) mod Pow2B[HufMaxBits + 1];
-            HufTB.Append(HufTxt[Idx + 1]);
-            I += HufCnt[Idx + 1];
-            BrAvail -= HufNb[Idx + 1];
-            Idx := (BrContainer div Pow2B[BrAvail - HufMaxBits + 1]) mod Pow2B[HufMaxBits + 1];
-            HufTB.Append(HufTxt[Idx + 1]);
-            I += HufCnt[Idx + 1];
-            BrAvail -= HufNb[Idx + 1];
+            I1 := BrContainer div 2251799813685248L + 1; // top 11 of 62 bits
+            BrContainer := (BrContainer - HufTop[I1]) * HufMul[I1];
+            I2 := BrContainer div 2251799813685248L + 1;
+            BrContainer := (BrContainer - HufTop[I2]) * HufMul[I2];
+            BrAvail -= HufNb[I1] + HufNb[I2];
+            if BrAvail <= 30 then begin
+                BrContainer += (InText[BrPos] * 16777216L + InText[BrPos - 1] * 65536 + InText[BrPos - 2] * 256 + InText[BrPos - 3]) * Pow2B[31 - BrAvail];
+                BrPos -= 4;
+                BrAvail += 32;
+            end;
+            I3 := BrContainer div 2251799813685248L + 1;
+            BrContainer := (BrContainer - HufTop[I3]) * HufMul[I3];
+            I4 := BrContainer div 2251799813685248L + 1;
+            BrContainer := (BrContainer - HufTop[I4]) * HufMul[I4];
+            BrAvail -= HufNb[I3] + HufNb[I4];
+            HufTB.Append(HufTxt[I1] + HufTxt[I2] + HufTxt[I3] + HufTxt[I4]);
+            I += HufCnt[I1] + HufCnt[I2] + HufCnt[I3] + HufCnt[I4];
         end;
-        BrContainer := BrContainer mod Pow2B[BrAvail + 1];
+        BrContainer := BrContainer div Pow2B[63 - BrAvail]; // back to the BrAvail low bits
         while I <= Count do begin
             while (BrAvail <= 48) and (BrPos >= BrStart) do begin
                 C := InText[BrPos];
@@ -1005,10 +1057,10 @@ codeunit 51150 "TOO ZSTD Data Compression"
                 BrPos -= 1;
                 BrAvail += 8;
             end;
-            if BrAvail >= HufMaxBits then
-                Idx := BrContainer div Pow2B[BrAvail - HufMaxBits + 1]
+            if BrAvail >= 11 then
+                Idx := BrContainer div Pow2B[BrAvail - 10]
             else
-                Idx := BrContainer * Pow2B[HufMaxBits - BrAvail + 1]; // stream end : zero padding
+                Idx := BrContainer * Pow2B[12 - BrAvail]; // stream end : zero padding
             // 2 literals per lookup / Append when the pair fits (Append ~70 ns per call)
             if (I < Count) and (HufPairBits[Idx + 1] > 0) then begin
                 NB := HufPairBits[Idx + 1];
@@ -1032,31 +1084,18 @@ codeunit 51150 "TOO ZSTD Data Compression"
     end;
 
     /// <summary>
-    /// Sequences section (RFC 8878 3.1.1.3.2) decoded and executed into OutTB.
-    /// Hot loop : bit reads and state updates inline (HOT-INLINE copies of ReadBitsBack), runs copied in bulk.
+    /// Sequences section (RFC 8878 3.1.1.3.2) : header and tables here, decode + execute in ExecSequences (its hot loop
+    /// opens the procedure : the .NET JIT inlines the runtime hooks of a method in source order until a budget is spent,
+    /// and every call before a loop spends a lot of it).
     /// </summary>
     local procedure DecodeSequences(BlockEnd: Integer)
     var
-        OfValue: BigInteger;
-        Offset: BigInteger;
         B0: Integer;
         SeqCount: Integer;
         Modes: Integer;
-        N: Integer;
-        NB: Integer;
         LLState: Integer;
         OFState: Integer;
         MLState: Integer;
-        LLCode: Integer;
-        OFCode: Integer;
-        MLCode: Integer;
-        LL: Integer;
-        ML: Integer;
-        RepCode: Integer;
-        TbLen: Integer;
-        Period: Integer;
-        Remain: Integer;
-        Chunk: Integer;
     begin
         NeedInBlock(1, BlockEnd);
         B0 := ReadByte();
@@ -1085,135 +1124,135 @@ codeunit 51150 "TOO ZSTD Data Compression"
             LLState := ReadBitsBack(DTableLog[1]);
             OFState := ReadBitsBack(DTableLog[2]);
             MLState := ReadBitsBack(DTableLog[3]);
+            ExecSequences(SeqCount, LLState + 1, OFState + 513, MLState + 1025);
+            if (BrAvail <> 0) or (BrPos >= BrStart) then
+                Error(CorruptErr);
+            BrContainer := 0;
+        end;
 
-            for N := 1 to SeqCount do begin
-                LLCode := DSymbol[LLState + 1];
-                OFCode := DSymbol[513 + OFState];
-                MLCode := DSymbol[1025 + MLState];
-                // no per-sequence code range check : SetupTable bounds every symbol (RLE byte checked, predefined and
-                // FSE tables built for symbols <= MaxSymbol 35 / 31 / 52)
+        // last literals
+        if LitPos <= LitLen then
+            OutTB.Append(LitText.Substring(LitPos, LitLen - LitPos + 1));
+    end;
 
-                // extra bits : OF, ML, LL. HOT-INLINE bit reads : the container is trimmed only when refilled (<= 62 bits,
-                // 4 then 2 bytes per statement), a field is read at bit BrAvail from the bottom (div + mod)
-                if BrAvail <= 30 then
-                    if BrPos - 3 >= BrStart then begin
-                        BrContainer := (BrContainer mod Pow2B[BrAvail + 1]) * 4294967296L + InText[BrPos] * 16777216L +
-                            InText[BrPos - 1] * 65536 + InText[BrPos - 2] * 256 + InText[BrPos - 3];
-                        BrPos -= 4;
-                        BrAvail += 32;
-                    end;
-                if BrAvail < 47 then
-                    if BrPos - 1 >= BrStart then begin
-                        BrContainer := (BrContainer mod Pow2B[BrAvail + 1]) * 65536 + InText[BrPos] * 256 + InText[BrPos - 1];
-                        BrPos -= 2;
-                        BrAvail += 16;
-                    end;
-                if BrAvail < 47 then begin
-                    // stream start : byte by byte
-                    BrContainer := BrContainer mod Pow2B[BrAvail + 1];
-                    while (BrAvail < 47) and (BrPos >= BrStart) do begin
-                        BrContainer := BrContainer * 256 + InText[BrPos];
-                        BrPos -= 1;
-                        BrAvail += 8;
-                    end;
+    /// <summary>
+    /// Decodes and executes the SeqCount sequences ; states are absolute cells (LL 1.., OF 513.., ML 1025..) of
+    /// DNext / DNbBits / DXBits / DXBase (FillSeqCells). The container is kept trimmed (exactly the BrAvail low bits) :
+    /// a field of N bits is V := C div 2^(BrAvail - N), C -= V x 2^(BrAvail - N) (one division, no mask).
+    /// </summary>
+    local procedure ExecSequences(SeqCount: Integer; LLC: Integer; OFC: Integer; MLC: Integer)
+    var
+        OfValue: BigInteger;
+        Offset: BigInteger;
+        V: BigInteger;
+        N: Integer;
+        NB: Integer;
+        LL: Integer;
+        ML: Integer;
+        RepCode: Integer;
+        TbLen: Integer;
+        Period: Integer;
+        Remain: Integer;
+        Chunk: Integer;
+    begin
+        // HOT fast loop : every sequence but the last one (no state update after it), while >= 12 bytes are left (3 refills
+        // of 4 bytes, no bound test). A refill when <= 30 bits are left leaves 31 .. 62 : OF <= 31 bits, ML + LL <= 31 (a
+        // block holds <= 128 KB : 16 bits of LL need LL >= 64 KB, so ML <= 15 bits), states <= 26
+        // N = sequences done ; the counter and LitPos move early in the body (statements late in the loop fall past the JIT
+        // inlining budget)
+        N := 0;
+        while (N + 1 < SeqCount) and (BrPos - 11 >= BrStart) do begin
+            N += 1;
+            if BrAvail <= 30 then begin
+                BrContainer := BrContainer * 4294967296L + InText[BrPos] * 16777216L + InText[BrPos - 1] * 65536 + InText[BrPos - 2] * 256 + InText[BrPos - 3];
+                BrPos -= 4;
+                BrAvail += 32;
+            end;
+            BrAvail -= DXBits[OFC];
+            OfValue := BrContainer div Pow2B[BrAvail + 1];
+            BrContainer -= OfValue * Pow2B[BrAvail + 1];
+            OfValue += DXBase[OFC];
+            if BrAvail <= 30 then begin
+                BrContainer := BrContainer * 4294967296L + InText[BrPos] * 16777216L + InText[BrPos - 1] * 65536 + InText[BrPos - 2] * 256 + InText[BrPos - 3];
+                BrPos -= 4;
+                BrAvail += 32;
+            end;
+            BrAvail -= DXBits[MLC];
+            V := BrContainer div Pow2B[BrAvail + 1];
+            BrContainer -= V * Pow2B[BrAvail + 1];
+            ML := DXBase[MLC] + V;
+            BrAvail -= DXBits[LLC];
+            V := BrContainer div Pow2B[BrAvail + 1];
+            BrContainer -= V * Pow2B[BrAvail + 1];
+            LL := DXBase[LLC] + V;
+            // states LL, ML, OF
+            if BrAvail <= 30 then begin
+                BrContainer := BrContainer * 4294967296L + InText[BrPos] * 16777216L + InText[BrPos - 1] * 65536 + InText[BrPos - 2] * 256 + InText[BrPos - 3];
+                BrPos -= 4;
+                BrAvail += 32;
+            end;
+            BrAvail -= DNbBits[LLC];
+            V := BrContainer div Pow2B[BrAvail + 1];
+            BrContainer -= V * Pow2B[BrAvail + 1];
+            LLC := DNext[LLC] + V;
+            BrAvail -= DNbBits[MLC];
+            V := BrContainer div Pow2B[BrAvail + 1];
+            BrContainer -= V * Pow2B[BrAvail + 1];
+            MLC := DNext[MLC] + V;
+            BrAvail -= DNbBits[OFC];
+            V := BrContainer div Pow2B[BrAvail + 1];
+            BrContainer -= V * Pow2B[BrAvail + 1];
+            OFC := DNext[OFC] + V;
+
+            // HOT-INLINE copy of ExecSequence(OfValue, LL, ML)
+            // offset : > 3 = new offset, else repeat code (shifted by one when LL = 0)
+            if OfValue > 3 then begin
+                Offset := OfValue - 3;
+                Rep3 := Rep2;
+                Rep2 := Rep1;
+                Rep1 := Offset;
+            end else begin
+                RepCode := OfValue;
+                if LL = 0 then
+                    RepCode += 1;
+                case RepCode of
+                    1:
+                        Offset := Rep1;
+                    2:
+                        begin
+                            Offset := Rep2;
+                            Rep2 := Rep1;
+                            Rep1 := Offset;
+                        end;
+                    3:
+                        begin
+                            Offset := Rep3;
+                            Rep3 := Rep2;
+                            Rep2 := Rep1;
+                            Rep1 := Offset;
+                        end;
+                    4:
+                        begin
+                            Offset := Rep1 - 1;
+                            Rep3 := Rep2;
+                            Rep2 := Rep1;
+                            Rep1 := Offset;
+                        end;
                 end;
-                // OF <= 31 + ML <= 16 bits : >= 47 after the refill unless the stream ends
-                NB := MLBits[MLCode + 1];
-                if BrAvail < OFCode + NB then
-                    Error(CorruptErr);
-                BrAvail -= OFCode;
-                OfValue := Pow2B[OFCode + 1] + (BrContainer div Pow2B[BrAvail + 1]) mod Pow2B[OFCode + 1];
-                BrAvail -= NB;
-                ML := MLBase[MLCode + 1] + (BrContainer div Pow2B[BrAvail + 1]) mod Pow2B[NB + 1];
-
-                if BrAvail <= 30 then
-                    if BrPos - 3 >= BrStart then begin
-                        BrContainer := (BrContainer mod Pow2B[BrAvail + 1]) * 4294967296L + InText[BrPos] * 16777216L +
-                            InText[BrPos - 1] * 65536 + InText[BrPos - 2] * 256 + InText[BrPos - 3];
-                        BrPos -= 4;
-                        BrAvail += 32;
-                    end;
-                if BrAvail < 42 then
-                    if BrPos - 1 >= BrStart then begin
-                        BrContainer := (BrContainer mod Pow2B[BrAvail + 1]) * 65536 + InText[BrPos] * 256 + InText[BrPos - 1];
-                        BrPos -= 2;
-                        BrAvail += 16;
-                    end;
-                if BrAvail < 42 then begin
-                    // stream start : byte by byte
-                    BrContainer := BrContainer mod Pow2B[BrAvail + 1];
-                    while (BrAvail < 42) and (BrPos >= BrStart) do begin
-                        BrContainer := BrContainer * 256 + InText[BrPos];
-                        BrPos -= 1;
-                        BrAvail += 8;
-                    end;
-                end;
-                // LL <= 16 + 3 states <= 26 bits : >= 42 after the refill unless the stream ends
-                NB := LLBits[LLCode + 1];
-                if BrAvail < NB then
-                    Error(CorruptErr);
-                BrAvail -= NB;
-                LL := LLBase[LLCode + 1] + (BrContainer div Pow2B[BrAvail + 1]) mod Pow2B[NB + 1];
-
-                // offset : > 3 = new offset, else repeat code (shifted by one when LL = 0)
-                if OfValue > 3 then begin
-                    Offset := OfValue - 3;
-                    Rep3 := Rep2;
-                    Rep2 := Rep1;
-                    Rep1 := Offset;
-                end else begin
-                    RepCode := OfValue;
-                    if LL = 0 then
-                        RepCode += 1;
-                    case RepCode of
-                        1:
-                            Offset := Rep1;
-                        2:
-                            begin
-                                Offset := Rep2;
-                                Rep2 := Rep1;
-                                Rep1 := Offset;
-                            end;
-                        3:
-                            begin
-                                Offset := Rep3;
-                                Rep3 := Rep2;
-                                Rep2 := Rep1;
-                                Rep1 := Offset;
-                            end;
-                        4:
-                            begin
-                                Offset := Rep1 - 1;
-                                Rep3 := Rep2;
-                                Rep2 := Rep1;
-                                Rep1 := Offset;
-                            end;
-                    end;
-                end;
-
-                // states : LL, ML, OF (none after the last sequence) ; <= 26 bits, no refill : >= 49 after the LL refill
-                // unless the stream ends, LL <= 16
-                if N < SeqCount then begin
-                    if BrAvail < DNbBits[LLState + 1] + DNbBits[1025 + MLState] + DNbBits[513 + OFState] then
-                        Error(CorruptErr);
-                    BrAvail -= DNbBits[LLState + 1];
-                    LLState := DBase[LLState + 1] + (BrContainer div Pow2B[BrAvail + 1]) mod Pow2B[DNbBits[LLState + 1] + 1];
-                    BrAvail -= DNbBits[1025 + MLState];
-                    MLState := DBase[1025 + MLState] + (BrContainer div Pow2B[BrAvail + 1]) mod Pow2B[DNbBits[1025 + MLState] + 1];
-                    BrAvail -= DNbBits[513 + OFState];
-                    OFState := DBase[513 + OFState] + (BrContainer div Pow2B[BrAvail + 1]) mod Pow2B[DNbBits[513 + OFState] + 1];
-                end;
-
-                // execute : LL literals, then ML bytes from Offset back
-                if LL > 0 then begin
-                    if LitPos + LL - 1 > LitLen then
-                        Error(CorruptErr);
-                    OutTB.Append(LitText.Substring(LitPos, LL));
-                    LitPos += LL;
-                end;
-                TbLen := OutTB.Length();
-                if (Offset < 1) or (Offset > OutDropped + TbLen) or (Offset > WinSize) or (Offset > TbLen) then
-                    Error(CorruptErr);
+            end;
+            // execute : LL literals (LitText from LitPos - LL after the move), then ML bytes from Offset back ; TbLen = output
+            // length after the literals. A match wholly before the literals (Offset >= LL + ML) goes with them in one Append
+            LitPos += LL;
+            if LitPos - 1 > LitLen then
+                Error(CorruptErr);
+            TbLen := OutTB.Length() + LL;
+            if (Offset < 1) or (Offset > TbLen) or (Offset > WinSize) then
+                Error(CorruptErr);
+            if Offset >= LL + ML then
+                OutTB.Append(LitText.Substring(LitPos - LL, LL) + OutTB.ToText(TbLen - Offset + 1, ML))
+            else begin
+                if LL > 0 then
+                    OutTB.Append(LitText.Substring(LitPos - LL, LL));
                 if Offset >= ML then
                     OutTB.Append(OutTB.ToText(TbLen - Offset + 1, ML))
                 else begin
@@ -1230,14 +1269,159 @@ codeunit 51150 "TOO ZSTD Data Compression"
                     end;
                 end;
             end;
-            if (BrAvail <> 0) or (BrPos >= BrStart) then
-                Error(CorruptErr);
-            BrContainer := 0;
         end;
 
-        // last literals
-        if LitPos <= LitLen then
-            OutTB.Append(LitText.Substring(LitPos, LitLen - LitPos + 1));
+        // careful loop : the stream start (bytes one by one, bit counts checked) and the last sequence
+        while N < SeqCount do begin
+            N += 1;
+            while (BrAvail <= 54) and (BrPos >= BrStart) do begin
+                BrContainer := BrContainer * 256 + InText[BrPos];
+                BrPos -= 1;
+                BrAvail += 8;
+            end;
+            if BrAvail < DXBits[OFC] + DXBits[MLC] then
+                Error(CorruptErr);
+            BrAvail -= DXBits[OFC];
+            OfValue := BrContainer div Pow2B[BrAvail + 1];
+            BrContainer -= OfValue * Pow2B[BrAvail + 1];
+            OfValue += DXBase[OFC];
+            BrAvail -= DXBits[MLC];
+            V := BrContainer div Pow2B[BrAvail + 1];
+            BrContainer -= V * Pow2B[BrAvail + 1];
+            ML := DXBase[MLC] + V;
+            while (BrAvail <= 54) and (BrPos >= BrStart) do begin
+                BrContainer := BrContainer * 256 + InText[BrPos];
+                BrPos -= 1;
+                BrAvail += 8;
+            end;
+            NB := 0;
+            if N < SeqCount then
+                NB := DNbBits[LLC] + DNbBits[MLC] + DNbBits[OFC];
+            if BrAvail < DXBits[LLC] + NB then
+                Error(CorruptErr);
+            BrAvail -= DXBits[LLC];
+            V := BrContainer div Pow2B[BrAvail + 1];
+            BrContainer -= V * Pow2B[BrAvail + 1];
+            LL := DXBase[LLC] + V;
+            if N < SeqCount then begin
+                BrAvail -= DNbBits[LLC];
+                V := BrContainer div Pow2B[BrAvail + 1];
+                BrContainer -= V * Pow2B[BrAvail + 1];
+                LLC := DNext[LLC] + V;
+                BrAvail -= DNbBits[MLC];
+                V := BrContainer div Pow2B[BrAvail + 1];
+                BrContainer -= V * Pow2B[BrAvail + 1];
+                MLC := DNext[MLC] + V;
+                BrAvail -= DNbBits[OFC];
+                V := BrContainer div Pow2B[BrAvail + 1];
+                BrContainer -= V * Pow2B[BrAvail + 1];
+                OFC := DNext[OFC] + V;
+            end;
+            ExecSequence(OfValue, LL, ML);
+        end;
+    end;
+
+    /// <summary>Repeat offset history and execution of one sequence (careful loop ; ExecSequences has an inline copy).</summary>
+    local procedure ExecSequence(OfValue: BigInteger; LL: Integer; ML: Integer)
+    var
+        Offset: BigInteger;
+        RepCode: Integer;
+        TbLen: Integer;
+        Period: Integer;
+        Remain: Integer;
+        Chunk: Integer;
+    begin
+        if OfValue > 3 then begin
+            Offset := OfValue - 3;
+            Rep3 := Rep2;
+            Rep2 := Rep1;
+            Rep1 := Offset;
+        end else begin
+            RepCode := OfValue;
+            if LL = 0 then
+                RepCode += 1;
+            case RepCode of
+                1:
+                    Offset := Rep1;
+                2:
+                    begin
+                        Offset := Rep2;
+                        Rep2 := Rep1;
+                        Rep1 := Offset;
+                    end;
+                3:
+                    begin
+                        Offset := Rep3;
+                        Rep3 := Rep2;
+                        Rep2 := Rep1;
+                        Rep1 := Offset;
+                    end;
+                4:
+                    begin
+                        Offset := Rep1 - 1;
+                        Rep3 := Rep2;
+                        Rep2 := Rep1;
+                        Rep1 := Offset;
+                    end;
+            end;
+        end;
+        if LitPos + LL - 1 > LitLen then
+            Error(CorruptErr);
+        TbLen := OutTB.Length() + LL;
+        if (Offset < 1) or (Offset > TbLen) or (Offset > WinSize) then
+            Error(CorruptErr);
+        if Offset >= LL + ML then
+            OutTB.Append(LitText.Substring(LitPos, LL) + OutTB.ToText(TbLen - Offset + 1, ML))
+        else begin
+            if LL > 0 then
+                OutTB.Append(LitText.Substring(LitPos, LL));
+            if Offset >= ML then
+                OutTB.Append(OutTB.ToText(TbLen - Offset + 1, ML))
+            else begin
+                Period := Offset;
+                Remain := ML;
+                while Remain > 0 do begin
+                    Chunk := Period;
+                    if Chunk > Remain then
+                        Chunk := Remain;
+                    OutTB.Append(OutTB.ToText(OutTB.Length() - Period + 1, Chunk));
+                    Remain -= Chunk;
+                    Period *= 2;
+                end;
+            end;
+        end;
+        LitPos += LL;
+    end;
+
+    /// <summary>Sequence cells of Slot (1 LL, 2 OF, 3 ML) after its table setup : next state base, extra bits, value base.</summary>
+    local procedure FillSeqCells(Slot: Integer; TableLog: Integer)
+    var
+        Base: Integer;
+        Cell: Integer;
+        S: Integer;
+    begin
+        Base := (Slot - 1) * 512;
+        for Cell := Base + 1 to Base + Pow2B[TableLog + 1] do begin
+            S := DSymbol[Cell];
+            DNext[Cell] := Base + DBase[Cell] + 1;
+            case Slot of
+                1:
+                    begin
+                        DXBits[Cell] := LLBits[S + 1];
+                        DXBase[Cell] := LLBase[S + 1];
+                    end;
+                2:
+                    begin
+                        DXBits[Cell] := S;
+                        DXBase[Cell] := Pow2B[S + 1];
+                    end;
+                3:
+                    begin
+                        DXBits[Cell] := MLBits[S + 1];
+                        DXBase[Cell] := MLBase[S + 1];
+                    end;
+            end;
+        end;
     end;
 
     /// <summary>Table for Slot (1 LL, 2 OF, 3 ML) : 0 predefined, 1 RLE, 2 FSE description, 3 repeat previous.</summary>
@@ -1277,6 +1461,8 @@ codeunit 51150 "TOO ZSTD Data Compression"
                 if not TableValid[Slot] then
                     Error(CorruptErr);
         end;
+        if Mode <> 3 then
+            FillSeqCells(Slot, TableLog); // RLE : TableLog 0, one cell
         TableValid[Slot] := true;
     end;
 
@@ -1494,7 +1680,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
     /// parse), Heavy max insert / max lazy / nice limits, depth 24-32 (-0.5 to -0.9 % size for +7 to +13 % time).
     /// These are the ColumnData profile ; the General profile adjusts them in ApplyGeneralProfile.
     /// </summary>
-    local procedure ApplyLevel(Level: Enum "TOO ZSTD Level"; Profile: Enum "TOO ZSTD Profile")
+    local procedure ApplyLevel(Level: Enum "TOO ZSTD Level")
     var
         I: Integer;
     begin
@@ -1547,11 +1733,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
             RepCheckCount := 1
         else
             RepCheckCount := 3;
-        if Profile = Profile::General then
-            ApplyGeneralProfile(Level)
-        else
-            if Profile <> Profile::ColumnData then
-                Error(SettingsErr);
+        ApplyGeneralProfile(Level);
         if TuneActive then
             ApplyTuning();
         HashMul := 1;
@@ -1746,11 +1928,11 @@ codeunit 51150 "TOO ZSTD Data Compression"
     begin
         if MaxStage < 3 then
             exit(false);
-        Clear(BlockTB);
+        BlockTB.Clear();
         FindSequences(Start, Size);
         LitText := LitTB.ToText();
         if not TryLiteralsHuffman() then begin
-            Clear(BlockTB); // drop the Huffman drafts (tree, streams) built as scratch in BlockTB
+            BlockTB.Clear(); // drop the Huffman drafts (tree, streams) built as scratch in BlockTB
             WriteLiteralsRaw();
         end;
         WriteSequences();
@@ -1781,7 +1963,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
     /// </summary>
     local procedure FindSequences(Start: Integer; Size: Integer)
     begin
-        Clear(LitTB);
+        LitTB.Clear();
         NbSeq := 0;
         LitCount := 0;
         SeqAnchor := Start;
@@ -1809,8 +1991,46 @@ codeunit 51150 "TOO ZSTD Data Compression"
     /// just past the best length, gain = 4 x length - log2(offset value). A lazy step wins when its gain beats the current
     /// one + 4 (+ 7 at depth 2), zstd ZSTD_compressBlock_lazy_generic margins. The sequence record (EmitSequence) is inline.
     /// Each AL statement costs a runtime hook (StmtHit) : a literal position runs ~20 statements + 4 per chain candidate.
+    /// Settings and the position-0 insert here, the parse loop in ParseLazyRun (it opens that procedure : the .NET JIT
+    /// inlines the runtime hooks of a method in source order until a budget is spent, see DecodeSequences).
     /// </summary>
     local procedure ParseLazy(Pos: Integer; BlockEnd: Integer)
+    var
+        Reach: Integer;
+        NiceStop: Integer;
+        LazyStop: Integer;
+        RunDiv: Integer;
+    begin
+        Reach := WindowSize; // chain candidates : Q - Cand <= WindowSize and < 1M (Chain = position mod 1M)
+        if Reach > 999999 then
+            Reach := 999999;
+        // limits set to 0 (off) become a length no match reaches : one test per use
+        NiceStop := NiceLen;
+        if NiceStop <= 0 then
+            NiceStop := 2147483647;
+        LazyStop := MaxLazyLen;
+        if LazyStop <= 0 then
+            LazyStop := 2147483647;
+        // literal step 1 + run / 128 in speed mode (zstd kSearchStrength 7), else 1
+        RunDiv := 1073741824;
+        if SpeedMode then
+            RunDiv := 128;
+        // position 0 of the input is a literal (no repeat offset or chain entry before it) : inserted only, searches start
+        // at 1. So PRep1 <= Q at every search : an offset never passes its match start, the initial PRep1 is 1
+        if Pos = 0 then begin
+            if (NextIns = 0) and (InsLast >= 0) and (BlockEnd >= 4) then begin
+                Chain[1] := Head[InsV mod 524287 + 1];
+                Head[InsV mod 524287 + 1] := 1 + PosBase;
+                InsV := InsV div 256 + InText[MinMatch + 1] * HashMul;
+                NextIns := 1;
+            end;
+            Pos := 1;
+        end;
+        ParseLazyRun(Pos, BlockEnd, Reach, NiceStop, LazyStop, RunDiv);
+    end;
+
+    /// <summary>ParseLazy loop (see ParseLazy) ; Reach, NiceStop, LazyStop, RunDiv : settings resolved by ParseLazy.</summary>
+    local procedure ParseLazyRun(Pos: Integer; BlockEnd: Integer; Reach: Integer; NiceStop: Integer; LazyStop: Integer; RunDiv: Integer)
     var
         Q: Integer;
         Cand: Integer;
@@ -1830,46 +2050,18 @@ codeunit 51150 "TOO ZSTD Data Compression"
         RepCode: Integer;
         Lim: Integer;
         LimQ: Integer;
-        Reach: Integer;
         LazyInc: Integer;
-        RunDiv: Integer;
-        NiceStop: Integer;
-        LazyStop: Integer;
+        InsEnd: Integer;
         DepthOf: array[2] of Integer;
         QChar: Char;
         Emit: Boolean;
     begin
-        Reach := WindowSize; // chain candidates : Q - Cand <= WindowSize and < 1M (Chain = position mod 1M)
-        if Reach > 999999 then
-            Reach := 999999;
-        // limits set to 0 (off) become a length no match reaches : one test per use
-        NiceStop := NiceLen;
-        if NiceStop <= 0 then
-            NiceStop := 2147483647;
-        LazyStop := MaxLazyLen;
-        if LazyStop <= 0 then
-            LazyStop := 2147483647;
-        // literal step 1 + run / 128 in speed mode (zstd kSearchStrength 7), else 1
-        RunDiv := 1073741824;
-        if SpeedMode then
-            RunDiv := 128;
         // chain depth DepthOf[LazyInc + 1] : primary search, lazy step (set with the match to beat)
         DepthOf[1] := SearchDepth;
         DepthOf[2] := SearchDepth;
         // per-byte extension limit min(16, BlockEnd - Q) : Q only increases, so it drops below 16 only past LimQ
         Lim := 16;
         LimQ := BlockEnd - 16;
-        // position 0 of the input is a literal (no repeat offset or chain entry before it) : inserted only, searches start
-        // at 1. So PRep1 <= Q at every search : an offset never passes its match start, the initial PRep1 is 1
-        if Pos = 0 then begin
-            if (NextIns = 0) and (InsLast >= 0) and (BlockEnd >= 4) then begin
-                Chain[1] := Head[InsV mod 524287 + 1];
-                Head[InsV mod 524287 + 1] := 1 + PosBase;
-                InsV := InsV div 256 + InText[MinMatch + 1] * HashMul;
-                NextIns := 1;
-            end;
-            Pos := 1;
-        end;
         // Q = search position : Pos + LazyInc (0 : primary search, 1 : lazy step). A literal moves Q only, Pos is set at a match
         Q := Pos;
         while Q - LazyInc + 4 <= BlockEnd do begin
@@ -1877,27 +2069,23 @@ codeunit 51150 "TOO ZSTD Data Compression"
             // one char read per position) : one position after a literal or for a lazy step, the match positions after a
             // match. Positions past InsLast = InLen - MinMatch are never inserted ; the roll reads at most one char past
             // InLen : guard chars (the stale InsV it leaves is never used)
-            if (NextIns <= Q) and (Q <= InsLast) then begin
-                if NextIns = Q then begin
+            if NextIns <= Q then begin
+                if (NextIns = Q) and (Q <= InsLast) then begin
                     Chain[Q mod 1000000 + 1] := Head[InsV mod 524287 + 1];
                     Head[InsV mod 524287 + 1] := Q + 1 + PosBase;
                     InsV := InsV div 256 + InText[Q + MinMatch + 1] * HashMul;
-                end else
-                    for I := NextIns to Q do begin
+                end else begin
+                    InsEnd := Q;
+                    if InsEnd > InsLast then
+                        InsEnd := InsLast;
+                    for I := NextIns to InsEnd do begin
                         Chain[I mod 1000000 + 1] := Head[InsV mod 524287 + 1];
                         Head[InsV mod 524287 + 1] := I + 1 + PosBase;
                         InsV := InsV div 256 + InText[I + MinMatch + 1] * HashMul;
                     end;
-                NextIns := Q + 1;
-            end else
-                if NextIns <= Q then begin
-                    for I := NextIns to InsLast do begin
-                        Chain[I mod 1000000 + 1] := Head[InsV mod 524287 + 1];
-                        Head[InsV mod 524287 + 1] := I + 1 + PosBase;
-                        InsV := InsV div 256 + InText[I + MinMatch + 1] * HashMul;
-                    end;
-                    NextIns := Q + 1;
                 end;
+                NextIns := Q + 1;
+            end;
 
             // best match at Q (FBOff is only read when FBLen > 0 and always set with it : no reset). BlockEnd - Q >= 4 : a
             // primary Q has Pos + 4 <= BlockEnd, a lazy one Pos + 5 <= BlockEnd
@@ -1907,77 +2095,50 @@ codeunit 51150 "TOO ZSTD Data Compression"
                 Lim := BlockEnd - Q;
             SDepth := DepthOf[LazyInc + 1];
             // repeat offsets : offset value 1..3, ~1 bit. The first byte is tested before the extension (most fail there) ;
-            // PRep1 <= Q, PRep2 / PRep3 (RepCheckCount 3) can still be the initial 4 / 8. A match up to the block end or
-            // of NiceLen (gzip nice_length) ends the search (SDepth 0). HOT-INLINE : same code for the 3 offsets
-            if InText[Q - PRep1 + 1] = InText[Q + 1] then begin
-                Cand := Q - PRep1;
-                L := 1;
-                while (InText[Cand + L + 1] = InText[Q + L + 1]) and (L < Lim) do // guard chars : no bound read
-                    L += 1;
-                if L = 16 then begin
-                    if Q + L + 64 <= BlockEnd then
-                        if InText.Substring(Cand + L + 1, 64) = InText.Substring(Q + L + 1, 64) then begin
-                            L += 64;
-                            while Q + L + 256 <= BlockEnd do
-                                if InText.Substring(Cand + L + 1, 256) = InText.Substring(Q + L + 1, 256) then
-                                    L += 256
-                                else
-                                    break;
-                            while Q + L + 64 <= BlockEnd do
-                                if InText.Substring(Cand + L + 1, 64) = InText.Substring(Q + L + 1, 64) then
-                                    L += 64
-                                else
-                                    break;
-                        end;
-                    while (InText[Cand + L + 1] = InText[Q + L + 1]) and (Q + L < BlockEnd) do
-                        L += 1;
-                end;
-                if L >= 4 then begin
-                    FBLen := L; // first candidate : gain 4 x L - 1 > 0
-                    FBOff := PRep1;
-                    FBGain := L * 4 - 1;
-                    if (Q + L = BlockEnd) or (L >= NiceStop) then
-                        SDepth := 0;
-                end;
-            end;
-            // PRep2 then PRep3 : R by expression (a statement per case branch costs more)
-            for RepNo := 2 to RepCheckCount do
-                if (PRep2 * (3 - RepNo) + PRep3 * (RepNo - 2) <= Q) and (PRep2 * (3 - RepNo) + PRep3 * (RepNo - 2) <= WindowSize) then
-                    if InText[Q - PRep2 * (3 - RepNo) - PRep3 * (RepNo - 2) + 1] = InText[Q + 1] then begin
-                        R := PRep2 * (3 - RepNo) + PRep3 * (RepNo - 2);
-                        Cand := Q - R;
-                        L := 1;
-                        while (InText[Cand + L + 1] = InText[Q + L + 1]) and (L < Lim) do
-                            L += 1;
-                        if L = 16 then begin
-                            if Q + L + 64 <= BlockEnd then
-                                if InText.Substring(Cand + L + 1, 64) = InText.Substring(Q + L + 1, 64) then begin
-                                    L += 64;
-                                    while Q + L + 256 <= BlockEnd do
-                                        if InText.Substring(Cand + L + 1, 256) = InText.Substring(Q + L + 1, 256) then
-                                            L += 256
-                                        else
-                                            break;
-                                    while Q + L + 64 <= BlockEnd do
-                                        if InText.Substring(Cand + L + 1, 64) = InText.Substring(Q + L + 1, 64) then
-                                            L += 64
-                                        else
-                                            break;
-                                end;
-                            while (InText[Cand + L + 1] = InText[Q + L + 1]) and (Q + L < BlockEnd) do
+            // PRep1 <= Q (and <= WindowSize : every emitted offset is), PRep2 / PRep3 (RepCheckCount 3) can still be the initial
+            // 4 / 8. A match up to the block end or of NiceLen (gzip nice_length) ends the chain search (SDepth 0).
+            // One loop for the 3 offsets, R by expression (a statement per case branch costs more) : one copy of the
+            // extension before the chain walk (code size before the chain walk spends the JIT inlining budget). Speed mode
+            // (1 repeat offset) tests the first byte of PRep1 before entering the loop
+            if (InText[Q - PRep1 + 1] = InText[Q + 1]) or (RepCheckCount > 1) then
+                for RepNo := 1 to RepCheckCount do begin
+                    R := PRep1 * ((2 - RepNo) * (3 - RepNo) div 2) + PRep2 * ((RepNo - 1) * (3 - RepNo)) + PRep3 * ((RepNo - 1) * (RepNo - 2) div 2);
+                    if (R <= Q) and (R <= WindowSize) then
+                        if InText[Q - R + 1] = InText[Q + 1] then begin
+                            Cand := Q - R;
+                            L := 1;
+                            while (InText[Cand + L + 1] = InText[Q + L + 1]) and (L < Lim) do // guard chars : no bound read
                                 L += 1;
-                        end;
-                        if L >= 4 then begin
-                            G := L * 4 - 1;
-                            if G > FBGain then begin
-                                FBLen := L;
-                                FBOff := R;
-                                FBGain := G;
-                                if (Q + L = BlockEnd) or (L >= NiceStop) then
-                                    SDepth := 0;
+                            if L = 16 then begin
+                                if Q + L + 64 <= BlockEnd then
+                                    if InText.Substring(Cand + L + 1, 64) = InText.Substring(Q + L + 1, 64) then begin
+                                        L += 64;
+                                        while Q + L + 256 <= BlockEnd do
+                                            if InText.Substring(Cand + L + 1, 256) = InText.Substring(Q + L + 1, 256) then
+                                                L += 256
+                                            else
+                                                break;
+                                        while Q + L + 64 <= BlockEnd do
+                                            if InText.Substring(Cand + L + 1, 64) = InText.Substring(Q + L + 1, 64) then
+                                                L += 64
+                                            else
+                                                break;
+                                    end;
+                                while (InText[Cand + L + 1] = InText[Q + L + 1]) and (Q + L < BlockEnd) do
+                                    L += 1;
+                            end;
+                            if L >= 4 then begin
+                                G := L * 4 - 1; // the first candidate always wins (FBGain 0)
+                                if G > FBGain then begin
+                                    FBLen := L;
+                                    FBOff := R;
+                                    FBGain := G;
+                                    if (Q + L = BlockEnd) or (L >= NiceStop) then
+                                        SDepth := 0;
+                                end;
                             end;
                         end;
-                    end;
+                end;
 
             // hash chain (the head entry for Q is Q itself ; a Q past InsLast was not inserted : its slot holds an older or
             // previous-call entry, rejected by the reach test) ; speed mode good_length 8 : a lazy step after a match >= 8
@@ -2181,8 +2342,12 @@ codeunit 51150 "TOO ZSTD Data Compression"
     /// the 5-byte one (>= 5 equal) ; the first one that reaches its minimum wins. A candidate is extended only when its
     /// first byte matches : forward (4 bytes per test to 16, 64-byte bulk, 4 bytes per test), then backward into the
     /// pending literals. No match : skip DfStep + (literal run) / 128 (zstd kSearchStrength 7 ; 8 : -0.03 % size, +1.2 % time).
-    /// The sequence record (EmitSequence) is inline. HOT-INLINE : one copy of the extension per
-    /// candidate (a loop over the 3 kinds cost ~20 statements per position).
+    /// Two parts, same output as one loop testing everything per position :
+    /// - HOT skip loop first in the procedure (the JIT inlines the runtime hooks of a method in source order until a budget
+    ///   is spent) : hashes (4 / 8 bytes rolled by the step when it is 2 or 3 : 2 or 3 chars read instead of 8), tables,
+    ///   and the 3 first-byte tests in one condition. A stale / empty candidate (negative) reads a char of a wrapped index
+    ///   ((Cand + 2^31) mod 2^30 + 1 : in 1 .. 2^30, past the input = char 0) : a false hit only, re-tested exactly below ;
+    /// - per hit : the 3 candidates in order with ONE copy of the extension, then the sequence (EmitSequence inline).
     /// </summary>
     local procedure ParseDoubleFast(Pos: Integer; BlockEnd: Integer)
     var
@@ -2197,6 +2362,8 @@ codeunit 51150 "TOO ZSTD Data Compression"
         S: Integer;
         L: Integer;
         ML: Integer;
+        MinL: Integer;
+        K: Integer;
         MStart: Integer;
         Off: Integer;
         NewPos: Integer;
@@ -2204,257 +2371,205 @@ codeunit 51150 "TOO ZSTD Data Compression"
         OV: Integer;
         RepCode: Integer;
         VPos: Integer;
+        Hit: Boolean;
         Same: Boolean;
     begin
-        VPos := -2;
+        VPos := -1000; // VS / VL hold no position : full read (a step of 2 or 3 from VPos never reaches 0)
         while Pos + 8 <= BlockEnd do begin
-            // 4 and 8 bytes at Pos (little-endian : VS low byte = InText[Pos + 1], VL = the next 4)
-            if VPos = Pos - 1 then begin
-                // rolled from Pos - 1 : one char read instead of 8
-                VS := VS div 256 + (VL mod 256) * 16777216L;
-                VL := VL div 256 + InText[Pos + 8] * 16777216L;
-            end else begin
-                VS := InText[Pos + 1] + InText[Pos + 2] * 256 + InText[Pos + 3] * 65536 + InText[Pos + 4] * 16777216L;
-                VL := InText[Pos + 5] + InText[Pos + 6] * 256 + InText[Pos + 7] * 65536 + InText[Pos + 8] * 16777216L;
-            end;
-            VPos := Pos;
-            // short hash on 5 bytes (VS + the low byte of VL, zstd dfast minMatch 5) : measured 2026-09-24 on column exports
-            // +1.2 % size, -7 % time (4-byte hash : a slot kept 4-byte-equal candidates that the 5-byte minimum then rejected).
-            // General profile, large input : 4 bytes (DfShortMul = 0), -0.8 % size on general files. 4294967291 = prime < 2^32
-            HS := ((((VS + (VL mod 256) * DfShortMul) mod 4294967291L) * 506832829) mod 4294967296L) div 8192;
-            // (a mod M + b mod M) mod M = (a mod M + b) mod M : b = VS x 2654435 < 2^54, sum < 2^55
-            HL := (((VL * 1640531527) mod 4294967296L + VS * 2654435) mod 4294967296L) div 8192;
-            CandL := DfLong[HL + 1] - 1 - PosBase;
-            CandS := DfShort[HS + 1] - 1 - PosBase;
-            DfLong[HL + 1] := Pos + 1 + PosBase;
-            DfShort[HS + 1] := Pos + 1 + PosBase;
+            // HOT skip loop : one position per pass, the tested position stays in VPos
+            repeat
+                // 4 and 8 bytes at Pos (little-endian : VS low byte = InText[Pos + 1], VL = the next 4)
+                if Pos - VPos = 3 then begin
+                    VS := VS div 16777216 + (VL mod 16777216) * 256;
+                    VL := VL div 16777216 + InText[Pos + 6] * 256 + InText[Pos + 7] * 65536 + InText[Pos + 8] * 16777216L;
+                end else
+                    if Pos - VPos = 2 then begin
+                        VS := VS div 65536 + (VL mod 65536) * 65536;
+                        VL := VL div 65536 + InText[Pos + 7] * 65536 + InText[Pos + 8] * 16777216L;
+                    end else begin
+                        VS := InText[Pos + 1] + InText[Pos + 2] * 256 + InText[Pos + 3] * 65536 + InText[Pos + 4] * 16777216L;
+                        VL := InText[Pos + 5] + InText[Pos + 6] * 256 + InText[Pos + 7] * 65536 + InText[Pos + 8] * 16777216L;
+                    end;
+                VPos := Pos;
+                // short hash on 5 bytes (VS + the low byte of VL, zstd dfast minMatch 5) : measured 2026-09-24 on column exports
+                // +1.2 % size, -7 % time (4-byte hash : a slot kept 4-byte-equal candidates that the 5-byte minimum then rejected).
+                // General profile, large input : 4 bytes (DfShortMul = 0), -0.8 % size on general files. 4294967291 = prime < 2^32
+                HS := ((((VS + (VL mod 256) * DfShortMul) mod 4294967291L) * 506832829) mod 4294967296L) div 8192;
+                // (a mod M + b mod M) mod M = (a mod M + b) mod M : b = VS x 2654435 < 2^54, sum < 2^55
+                HL := (((VL * 1640531527) mod 4294967296L + VS * 2654435) mod 4294967296L) div 8192;
+                CandL := DfLong[HL + 1] - 1 - PosBase;
+                CandS := DfShort[HS + 1] - 1 - PosBase;
+                DfLong[HL + 1] := Pos + 1 + PosBase;
+                DfShort[HS + 1] := Pos + 1 + PosBase;
+                // PRep1 <= Pos + 1 (an offset never passes its match start, the initial one is 1) : no bound test
+                Hit := (InText[Pos + 2 - PRep1] = InText[Pos + 2]) or (InText[(CandL + 2147483648L) mod 1073741824 + 1] = InText[Pos + 1]) or
+                    (InText[(CandS + 2147483648L) mod 1073741824 + 1] = InText[Pos + 1]);
+                Pos += DfStep + (Pos - SeqAnchor) div 128;
+            until Hit or (Pos + 8 > BlockEnd);
 
-            // Rep1 at Pos + 1 (minimum 4) ; PRep1 <= Pos + 1 (an offset never passes its match start, the initial one is 1) :
-            // no bound test
-            ML := 0;
-            if InText[Pos + 2 - PRep1] = InText[Pos + 2] then begin
-                S := Pos + 1;
-                Cn := S - PRep1;
-                L := 1;
-                // extension : 4 bytes per test to 16, 64-byte bulk, 256-byte bulk after a 64 hit, then 4 bytes per test. The
-                // tests read up to 4 chars past BlockEnd (guard chars), the limit test drops them
-                while (InText[Cn + L + 1] = InText[S + L + 1]) and (InText[Cn + L + 2] = InText[S + L + 2]) and
-                    (InText[Cn + L + 3] = InText[S + L + 3]) and (InText[Cn + L + 4] = InText[S + L + 4]) and (L + 4 <= 16) and (S + L + 4 <= BlockEnd)
-                do
-                    L += 4;
-                if (InText[Cn + L + 1] = InText[S + L + 1]) and (InText[Cn + L + 2] = InText[S + L + 2]) and (L + 2 <= 16) and (S + L + 2 <= BlockEnd) then
-                    L += 2;
-                if (InText[Cn + L + 1] = InText[S + L + 1]) and (L < 16) and (S + L < BlockEnd) then
-                    L += 1;
-                if L = 16 then begin
-                    if S + L + 64 <= BlockEnd then
-                        if InText.Substring(Cn + L + 1, 64) = InText.Substring(S + L + 1, 64) then begin
-                            L += 64;
-                            while S + L + 256 <= BlockEnd do
-                                if InText.Substring(Cn + L + 1, 256) = InText.Substring(S + L + 1, 256) then
-                                    L += 256
-                                else
-                                    break;
-                            while S + L + 64 <= BlockEnd do
-                                if InText.Substring(Cn + L + 1, 64) = InText.Substring(S + L + 1, 64) then
-                                    L += 64
-                                else
-                                    break;
-                        end;
-                    while (InText[Cn + L + 1] = InText[S + L + 1]) and (InText[Cn + L + 2] = InText[S + L + 2]) and
-                        (InText[Cn + L + 3] = InText[S + L + 3]) and (InText[Cn + L + 4] = InText[S + L + 4]) and (S + L + 4 <= BlockEnd)
-                    do
-                        L += 4;
-                    if (InText[Cn + L + 1] = InText[S + L + 1]) and (InText[Cn + L + 2] = InText[S + L + 2]) and (S + L + 2 <= BlockEnd) then
-                        L += 2;
-                    if (InText[Cn + L + 1] = InText[S + L + 1]) and (S + L < BlockEnd) then
-                        L += 1;
-                end;
-                if L >= 4 then begin
-                    ML := L;
-                    MStart := S;
-                    Off := PRep1;
-                end;
-            end;
-            // the 8-byte candidate (minimum 8), then the 5-byte one (minimum 5 : zstd level 3 minMatch, a 4-byte match barely
-            // pays for its sequence)
-            if ML = 0 then begin
-                if (CandL >= 0) and (Pos - CandL <= WindowSize) then
-                    if InText[CandL + 1] = InText[Pos + 1] then begin
+            if Hit then begin
+                Pos := VPos;
+                // the 3 candidates in order, exact tests : Rep1 at Pos + 1 (minimum 4), the 8-byte one (minimum 8), then the
+                // 5-byte one (minimum 5 : zstd level 3 minMatch, a 4-byte match barely pays for its sequence)
+                ML := 0;
+                K := 0;
+                repeat
+                    K += 1;
+                    Cn := -1;
+                    case K of
+                        1:
+                            if InText[Pos + 2 - PRep1] = InText[Pos + 2] then begin
+                                S := Pos + 1;
+                                Cn := S - PRep1;
+                                MinL := 4;
+                            end;
+                        2:
+                            if (CandL >= 0) and (Pos - CandL <= WindowSize) then
+                                if InText[CandL + 1] = InText[Pos + 1] then begin
+                                    S := Pos;
+                                    Cn := CandL;
+                                    MinL := 8;
+                                end;
+                        3:
+                            if (CandS >= 0) and (CandS <> CandL) and (Pos - CandS <= WindowSize) then
+                                if InText[CandS + 1] = InText[Pos + 1] then begin
+                                    S := Pos;
+                                    Cn := CandS;
+                                    MinL := 5;
+                                end;
+                    end;
+                    if Cn >= 0 then begin
                         L := 1;
                         // extension : 4 bytes per test to 16, 64-byte bulk, 256-byte bulk after a 64 hit, then 4 bytes per test. The
                         // tests read up to 4 chars past BlockEnd (guard chars), the limit test drops them
-                        while (InText[CandL + L + 1] = InText[Pos + L + 1]) and (InText[CandL + L + 2] = InText[Pos + L + 2]) and
-                            (InText[CandL + L + 3] = InText[Pos + L + 3]) and (InText[CandL + L + 4] = InText[Pos + L + 4]) and (L + 4 <= 16) and (Pos + L + 4 <= BlockEnd)
+                        while (InText[Cn + L + 1] = InText[S + L + 1]) and (InText[Cn + L + 2] = InText[S + L + 2]) and
+                            (InText[Cn + L + 3] = InText[S + L + 3]) and (InText[Cn + L + 4] = InText[S + L + 4]) and (L + 4 <= 16) and (S + L + 4 <= BlockEnd)
                         do
                             L += 4;
-                        if (InText[CandL + L + 1] = InText[Pos + L + 1]) and (InText[CandL + L + 2] = InText[Pos + L + 2]) and (L + 2 <= 16) and (Pos + L + 2 <= BlockEnd) then
+                        if (InText[Cn + L + 1] = InText[S + L + 1]) and (InText[Cn + L + 2] = InText[S + L + 2]) and (L + 2 <= 16) and (S + L + 2 <= BlockEnd) then
                             L += 2;
-                        if (InText[CandL + L + 1] = InText[Pos + L + 1]) and (L < 16) and (Pos + L < BlockEnd) then
+                        if (InText[Cn + L + 1] = InText[S + L + 1]) and (L < 16) and (S + L < BlockEnd) then
                             L += 1;
                         if L = 16 then begin
-                            if Pos + L + 64 <= BlockEnd then
-                                if InText.Substring(CandL + L + 1, 64) = InText.Substring(Pos + L + 1, 64) then begin
+                            if S + L + 64 <= BlockEnd then
+                                if InText.Substring(Cn + L + 1, 64) = InText.Substring(S + L + 1, 64) then begin
                                     L += 64;
-                                    while Pos + L + 256 <= BlockEnd do
-                                        if InText.Substring(CandL + L + 1, 256) = InText.Substring(Pos + L + 1, 256) then
+                                    while S + L + 256 <= BlockEnd do
+                                        if InText.Substring(Cn + L + 1, 256) = InText.Substring(S + L + 1, 256) then
                                             L += 256
                                         else
                                             break;
-                                    while Pos + L + 64 <= BlockEnd do
-                                        if InText.Substring(CandL + L + 1, 64) = InText.Substring(Pos + L + 1, 64) then
+                                    while S + L + 64 <= BlockEnd do
+                                        if InText.Substring(Cn + L + 1, 64) = InText.Substring(S + L + 1, 64) then
                                             L += 64
                                         else
                                             break;
                                 end;
-                            while (InText[CandL + L + 1] = InText[Pos + L + 1]) and (InText[CandL + L + 2] = InText[Pos + L + 2]) and
-                                (InText[CandL + L + 3] = InText[Pos + L + 3]) and (InText[CandL + L + 4] = InText[Pos + L + 4]) and (Pos + L + 4 <= BlockEnd)
+                            while (InText[Cn + L + 1] = InText[S + L + 1]) and (InText[Cn + L + 2] = InText[S + L + 2]) and
+                                (InText[Cn + L + 3] = InText[S + L + 3]) and (InText[Cn + L + 4] = InText[S + L + 4]) and (S + L + 4 <= BlockEnd)
                             do
                                 L += 4;
-                            if (InText[CandL + L + 1] = InText[Pos + L + 1]) and (InText[CandL + L + 2] = InText[Pos + L + 2]) and (Pos + L + 2 <= BlockEnd) then
+                            if (InText[Cn + L + 1] = InText[S + L + 1]) and (InText[Cn + L + 2] = InText[S + L + 2]) and (S + L + 2 <= BlockEnd) then
                                 L += 2;
-                            if (InText[CandL + L + 1] = InText[Pos + L + 1]) and (Pos + L < BlockEnd) then
+                            if (InText[Cn + L + 1] = InText[S + L + 1]) and (S + L < BlockEnd) then
                                 L += 1;
                         end;
-                        if L >= 8 then begin
+                        if L >= MinL then begin
                             ML := L;
-                            MStart := Pos;
-                            Off := Pos - CandL;
+                            MStart := S;
+                            Off := S - Cn;
                         end;
                     end;
+                until (ML > 0) or (K = 3);
+
                 if ML = 0 then
-                    if (CandS >= 0) and (CandS <> CandL) and (Pos - CandS <= WindowSize) then
-                        if InText[CandS + 1] = InText[Pos + 1] then begin
-                            L := 1;
-                            // extension : 4 bytes per test to 16, 64-byte bulk, 256-byte bulk after a 64 hit, then 4 bytes per test. The
-                            // tests read up to 4 chars past BlockEnd (guard chars), the limit test drops them
-                            while (InText[CandS + L + 1] = InText[Pos + L + 1]) and (InText[CandS + L + 2] = InText[Pos + L + 2]) and
-                                (InText[CandS + L + 3] = InText[Pos + L + 3]) and (InText[CandS + L + 4] = InText[Pos + L + 4]) and (L + 4 <= 16) and (Pos + L + 4 <= BlockEnd)
-                            do
-                                L += 4;
-                            if (InText[CandS + L + 1] = InText[Pos + L + 1]) and (InText[CandS + L + 2] = InText[Pos + L + 2]) and (L + 2 <= 16) and (Pos + L + 2 <= BlockEnd) then
-                                L += 2;
-                            if (InText[CandS + L + 1] = InText[Pos + L + 1]) and (L < 16) and (Pos + L < BlockEnd) then
-                                L += 1;
-                            if L = 16 then begin
-                                if Pos + L + 64 <= BlockEnd then
-                                    if InText.Substring(CandS + L + 1, 64) = InText.Substring(Pos + L + 1, 64) then begin
-                                        L += 64;
-                                        while Pos + L + 256 <= BlockEnd do
-                                            if InText.Substring(CandS + L + 1, 256) = InText.Substring(Pos + L + 1, 256) then
-                                                L += 256
-                                            else
-                                                break;
-                                        while Pos + L + 64 <= BlockEnd do
-                                            if InText.Substring(CandS + L + 1, 64) = InText.Substring(Pos + L + 1, 64) then
-                                                L += 64
-                                            else
-                                                break;
-                                    end;
-                                while (InText[CandS + L + 1] = InText[Pos + L + 1]) and (InText[CandS + L + 2] = InText[Pos + L + 2]) and
-                                    (InText[CandS + L + 3] = InText[Pos + L + 3]) and (InText[CandS + L + 4] = InText[Pos + L + 4]) and (Pos + L + 4 <= BlockEnd)
-                                do
-                                    L += 4;
-                                if (InText[CandS + L + 1] = InText[Pos + L + 1]) and (InText[CandS + L + 2] = InText[Pos + L + 2]) and (Pos + L + 2 <= BlockEnd) then
-                                    L += 2;
-                                if (InText[CandS + L + 1] = InText[Pos + L + 1]) and (Pos + L < BlockEnd) then
-                                    L += 1;
-                            end;
-                            if L >= 5 then begin
-                                ML := L;
-                                MStart := Pos;
-                                Off := Pos - CandS;
-                            end;
-                        end;
-            end;
+                    Pos += DfStep + (Pos - SeqAnchor) div 128
+                else begin
+                    // backward extension into the pending literals
+                    Same := true;
+                    while Same and (MStart > SeqAnchor) and (MStart - Off > 0) do
+                        if InText[MStart] = InText[MStart - Off] then begin
+                            MStart -= 1;
+                            ML += 1;
+                        end else
+                            Same := false;
 
-            if ML = 0 then
-                Pos += DfStep + (Pos - SeqAnchor) div 128
-            else begin
-                // backward extension into the pending literals
-                Same := true;
-                while Same and (MStart > SeqAnchor) and (MStart - Off > 0) do
-                    if InText[MStart] = InText[MStart - Off] then begin
-                        MStart -= 1;
-                        ML += 1;
+                    // HOT-INLINE copy of EmitSequence(MStart, ML, Off)
+                    LL := MStart - SeqAnchor;
+                    if LL > 0 then begin
+                        LitTB.Append(InText.Substring(SeqAnchor + 1, LL));
+                        LitCount += LL;
+                    end;
+                    OV := Off + 3;
+                    if LL > 0 then begin
+                        if Off = PRep1 then
+                            OV := 1
+                        else
+                            if Off = PRep2 then
+                                OV := 2
+                            else
+                                if Off = PRep3 then
+                                    OV := 3;
                     end else
-                        Same := false;
-
-                // HOT-INLINE copy of EmitSequence(MStart, ML, Off)
-                LL := MStart - SeqAnchor;
-                if LL > 0 then begin
-                    LitTB.Append(InText.Substring(SeqAnchor + 1, LL));
-                    LitCount += LL;
-                end;
-                OV := Off + 3;
-                if LL > 0 then begin
-                    if Off = PRep1 then
-                        OV := 1
-                    else
                         if Off = PRep2 then
-                            OV := 2
+                            OV := 1
                         else
                             if Off = PRep3 then
-                                OV := 3;
-                end else
-                    if Off = PRep2 then
-                        OV := 1
-                    else
-                        if Off = PRep3 then
-                            OV := 2
-                        else
-                            if Off = PRep1 - 1 then
-                                OV := 3;
-                if OV > 3 then begin
-                    PRep3 := PRep2;
-                    PRep2 := PRep1;
-                    PRep1 := Off;
-                end else begin
-                    RepCode := OV;
-                    if LL = 0 then
-                        RepCode += 1;
-                    case RepCode of
-                        2:
-                            begin
-                                PRep2 := PRep1;
-                                PRep1 := Off;
-                            end;
-                        3, 4:
-                            begin
-                                PRep3 := PRep2;
-                                PRep2 := PRep1;
-                                PRep1 := Off;
-                            end;
+                                OV := 2
+                            else
+                                if Off = PRep1 - 1 then
+                                    OV := 3;
+                    if OV > 3 then begin
+                        PRep3 := PRep2;
+                        PRep2 := PRep1;
+                        PRep1 := Off;
+                    end else begin
+                        RepCode := OV;
+                        if LL = 0 then
+                            RepCode += 1;
+                        case RepCode of
+                            2:
+                                begin
+                                    PRep2 := PRep1;
+                                    PRep1 := Off;
+                                end;
+                            3, 4:
+                                begin
+                                    PRep3 := PRep2;
+                                    PRep2 := PRep1;
+                                    PRep1 := Off;
+                                end;
+                        end;
                     end;
-                end;
-                NbSeq += 1;
-                SeqLL[NbSeq] := LL;
-                SeqML[NbSeq] := ML;
-                SeqOfv[NbSeq] := OV;
-                NewPos := MStart + ML;
-                SeqAnchor := NewPos;
+                    NbSeq += 1;
+                    SeqLL[NbSeq] := LL;
+                    SeqML[NbSeq] := ML;
+                    SeqOfv[NbSeq] := OV;
+                    NewPos := MStart + ML;
+                    SeqAnchor := NewPos;
 
-                // index 2 positions of the match : start + 2, end - 2
-                P := MStart + 2;
-                if (P > Pos) and (P + 8 <= InLen) then begin
-                    VS := InText[P + 1] + InText[P + 2] * 256 + InText[P + 3] * 65536 + InText[P + 4] * 16777216L;
-                    VL := InText[P + 5] + InText[P + 6] * 256 + InText[P + 7] * 65536 + InText[P + 8] * 16777216L;
-                    HS := ((((VS + (VL mod 256) * DfShortMul) mod 4294967291L) * 506832829) mod 4294967296L) div 8192;
-                    HL := (((VL * 1640531527) mod 4294967296L + VS * 2654435) mod 4294967296L) div 8192;
-                    DfLong[HL + 1] := P + 1 + PosBase;
-                    DfShort[HS + 1] := P + 1 + PosBase;
+                    // index 2 positions of the match : start + 2, end - 2
+                    P := MStart + 2;
+                    if (P > Pos) and (P + 8 <= InLen) then begin
+                        VS := InText[P + 1] + InText[P + 2] * 256 + InText[P + 3] * 65536 + InText[P + 4] * 16777216L;
+                        VL := InText[P + 5] + InText[P + 6] * 256 + InText[P + 7] * 65536 + InText[P + 8] * 16777216L;
+                        HS := ((((VS + (VL mod 256) * DfShortMul) mod 4294967291L) * 506832829) mod 4294967296L) div 8192;
+                        HL := (((VL * 1640531527) mod 4294967296L + VS * 2654435) mod 4294967296L) div 8192;
+                        DfLong[HL + 1] := P + 1 + PosBase;
+                        DfShort[HS + 1] := P + 1 + PosBase;
+                    end;
+                    P := NewPos - 2;
+                    if (P > Pos) and (P + 8 <= InLen) then begin
+                        VS := InText[P + 1] + InText[P + 2] * 256 + InText[P + 3] * 65536 + InText[P + 4] * 16777216L;
+                        VL := InText[P + 5] + InText[P + 6] * 256 + InText[P + 7] * 65536 + InText[P + 8] * 16777216L;
+                        HS := ((((VS + (VL mod 256) * DfShortMul) mod 4294967291L) * 506832829) mod 4294967296L) div 8192;
+                        HL := (((VL * 1640531527) mod 4294967296L + VS * 2654435) mod 4294967296L) div 8192;
+                        DfLong[HL + 1] := P + 1 + PosBase;
+                        DfShort[HS + 1] := P + 1 + PosBase;
+                    end;
+                    VPos := -1000; // VS / VL now hold P's bytes : full read at the next Pos
+                    Pos := NewPos;
                 end;
-                P := NewPos - 2;
-                if (P > Pos) and (P + 8 <= InLen) then begin
-                    VS := InText[P + 1] + InText[P + 2] * 256 + InText[P + 3] * 65536 + InText[P + 4] * 16777216L;
-                    VL := InText[P + 5] + InText[P + 6] * 256 + InText[P + 7] * 65536 + InText[P + 8] * 16777216L;
-                    HS := ((((VS + (VL mod 256) * DfShortMul) mod 4294967291L) * 506832829) mod 4294967296L) div 8192;
-                    HL := (((VL * 1640531527) mod 4294967296L + VS * 2654435) mod 4294967296L) div 8192;
-                    DfLong[HL + 1] := P + 1 + PosBase;
-                    DfShort[HS + 1] := P + 1 + PosBase;
-                end;
-                VPos := -2; // VS / VL now hold P's bytes : full rebuild at the next Pos
-                Pos := NewPos;
             end;
         end;
     end;
@@ -2731,7 +2846,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
     /// Huffman literals section into BlockTB (empty on entry) ; false, BlockTB left empty, when it does not beat raw.
     /// Code lengths from a plain Huffman tree limited to 11 bits, canonical codes identical to the decoder table layout,
     /// tree description direct (4-bit weights) or FSE-compressed (2 states), whichever is shorter.
-    /// 1 stream below 256 literals, else 4 streams of (LitCount + 3) div 4. ponytail: no treeless reuse yet (stage 5).
+    /// 1 stream below 256 literals, else 4 streams of (LitCount + 3) div 4.
     /// </summary>
     local procedure TryLiteralsHuffman(): Boolean
     var
@@ -2750,14 +2865,26 @@ codeunit 51150 "TOO ZSTD Data Compression"
         NBits: Integer;
         RawHeader: Integer;
         Start: Integer;
+        PayloadBits: Integer;
         RankCount: array[12] of Integer;
         RankNext: array[12] of Integer;
     begin
         if (MaxStage < 4) or (LitCount < 64) then // ponytail: header + tree cost more than they save on tiny sets
             exit(false);
         Clear(LitHist);
-        for I := 1 to LitCount do
-            LitHist[LitText[I] + 1] += 1; // one statement (runtime hook) per literal
+        // 4 literals per loop test (a statement per literal, a condition per 4)
+        I := 1;
+        while I + 3 <= LitCount do begin
+            LitHist[LitText[I] + 1] += 1;
+            LitHist[LitText[I + 1] + 1] += 1;
+            LitHist[LitText[I + 2] + 1] += 1;
+            LitHist[LitText[I + 3] + 1] += 1;
+            I += 4;
+        end;
+        while I <= LitCount do begin
+            LitHist[LitText[I] + 1] += 1;
+            I += 1;
+        end;
         for S := 0 to 255 do
             if LitHist[S + 1] > 0 then begin
                 Distinct += 1;
@@ -2775,6 +2902,18 @@ codeunit 51150 "TOO ZSTD Data Compression"
         TreeText := BuildTreeDescription(MaxSym);
         if TreeText = '' then
             exit(false);
+        RawHeader := 1;
+        if LitCount >= 32 then
+            RawHeader := 2;
+        if LitCount >= 4096 then
+            RawHeader := 3;
+        // lower bound of the section (header >= 3, tree, payload bits without padding / jump table) : when even it does not
+        // beat raw, the streams are not encoded (same decision as the exact test below)
+        PayloadBits := 0;
+        for S := 0 to MaxSym do
+            PayloadBits += LitHist[S + 1] * HufLen[S + 1];
+        if 3 + StrLen(TreeText) + PayloadBits div 8 >= RawHeader + LitCount then
+            exit(false);
 
         // canonical codes : weight 1 (longest) first, symbols in order inside a weight (= decoder table order)
         for S := 0 to MaxSym do
@@ -2790,6 +2929,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
                 HufCode[S + 1] := RankNext[W] div Pow2B[W];
                 RankNext[W] += Pow2B[W];
             end;
+            HufCodeMul[S + 1] := Pow2B[HufLen[S + 1] + 1];
         end;
 
         // streams
@@ -2832,15 +2972,10 @@ codeunit 51150 "TOO ZSTD Data Compression"
                     NBits := 18;
                 end;
         end;
-        RawHeader := 1;
-        if LitCount >= 32 then
-            RawHeader := 2;
-        if LitCount >= 4096 then
-            RawHeader := 3;
         if HeaderBytes + CompSize >= RawHeader + LitCount then
             exit(false);
 
-        Clear(BlockTB);
+        BlockTB.Clear();
         H := 2 + SizeFormat * 4 + LitCount * 16 + CompSize * Pow2B[NBits + 5];
         for I := 1 to HeaderBytes do begin
             PutBlockByte(H mod 256);
@@ -2863,31 +2998,41 @@ codeunit 51150 "TOO ZSTD Data Compression"
     /// <summary>One backward Huffman stream for LitText[FirstIdx .. LastIdx] : written last to first, so the decoder reads FirstIdx first.</summary>
     local procedure EncodeHufStream(FirstIdx: Integer; LastIdx: Integer): Text
     var
-        C: Integer;
+        BwMul: BigInteger;
+        C1: Integer;
+        C2: Integer;
         I: Integer;
     begin
-        Clear(BlockTB);
+        BlockTB.Clear(); // keeps the capacity
         BwAcc := 0;
-        BwCount := 0;
-        // HOT : 2 literals per add (codes <= 11 bits : <= 15 pending + 22), 2-byte flushes only (AddBits of the close
-        // takes up to 15 pending bits)
+        BwMul := 1;
+        // HOT : 2 literals per add, the bit position as a multiplier BwMul = 2^pending (no 2^n lookup), 4-byte flushes
+        // (< 32 pending + 22 < 2^54) in one Append ; then 2-byte flushes and back to BwCount < 16 for the close
         I := LastIdx;
         while I > FirstIdx do begin
-            C := LitText[I];
-            BwAcc += (HufCode[C + 1] + HufCode[LitText[I - 1] + 1] * Pow2B[HufLen[C + 1] + 1]) * Pow2B[BwCount + 1];
-            BwCount += HufLen[C + 1] + HufLen[LitText[I - 1] + 1];
-            while BwCount >= 16 do begin
-                BlockTB.Append(PairTbl[BwAcc mod 65536 + 1]);
-                BwAcc := BwAcc div 65536;
-                BwCount -= 16;
+            C1 := LitText[I] + 1;
+            C2 := LitText[I - 1] + 1;
+            BwAcc += (HufCode[C1] + HufCode[C2] * HufCodeMul[C1]) * BwMul;
+            BwMul *= HufCodeMul[C1] * HufCodeMul[C2];
+            if BwMul >= 4294967296L then begin
+                BlockTB.Append(PairTbl[BwAcc mod 65536 + 1] + PairTbl[(BwAcc div 65536) mod 65536 + 1]);
+                BwAcc := BwAcc div 4294967296L;
+                BwMul := BwMul div 4294967296L;
             end;
             I -= 2;
         end;
         if I = FirstIdx then begin
-            C := LitText[I];
-            BwAcc += HufCode[C + 1] * Pow2B[BwCount + 1];
-            BwCount += HufLen[C + 1];
+            C1 := LitText[I] + 1;
+            BwAcc += HufCode[C1] * BwMul;
+            BwMul *= HufCodeMul[C1];
         end;
+        while BwMul >= 65536 do begin
+            BlockTB.Append(PairTbl[BwAcc mod 65536 + 1]);
+            BwAcc := BwAcc div 65536;
+            BwMul := BwMul div 65536;
+        end;
+        BwCount := BwMul; // < 65536
+        BwCount := HighBit(BwCount);
         BitCloseStream();
         exit(BlockTB.ToText());
     end;
@@ -3037,7 +3182,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
         W2: Integer;
     begin
         if MaxSym <= 128 then begin
-            Clear(BlockTB);
+            BlockTB.Clear();
             PutBlockByte(127 + MaxSym);
             I := 1;
             while I <= MaxSym do begin
@@ -3086,7 +3231,7 @@ codeunit 51150 "TOO ZSTD Data Compression"
             exit('');
         NormalizeCounts(MaxW, 6, N);
         BuildCTable(4, MaxW, 6);
-        Clear(BlockTB);
+        BlockTB.Clear();
         BwAcc := 0;
         BwCount := 0;
         WriteNCount(MaxW, 6);
@@ -3123,11 +3268,6 @@ codeunit 51150 "TOO ZSTD Data Compression"
     var
         V: Integer;
         N: Integer;
-        Code: Integer;
-        Idx: Integer;
-        NB: Integer;
-        NbOF: Integer;
-        NbML: Integer;
         Slot: Integer;
         StateLL: Integer;
         StateOF: Integer;
@@ -3215,63 +3355,106 @@ codeunit 51150 "TOO ZSTD Data Compression"
         AddBits(SeqLL[N], LLBits[SeqLLCode[N] + 1]);
         AddBits(SeqML[N] - 3, MLBits[SeqMLCode[N] + 1]);
         AddBits(SeqOfv[N], SeqOFCode[N]);
+        EncodeSeqStream(StateLL, StateOF, StateML, RleLL, RleOF, RleML);
+    end;
+
+    /// <summary>
+    /// Sequences NbSeq - 1 .. 1 into the bitstream (BwAcc, at most 7 pending bits on entry), then the final states and the
+    /// close. HOT loop first in the procedure (JIT inlining budget, see DecodeSequences) : codes read once, FSE encoding
+    /// with one 32-bit division per state (Q := State div 2^nb ; low bits = State - Q x 2^nb), extra bits by subtraction of
+    /// the code baseline (no mask), the bit position as a multiplier BwMul = 2^pending, 4-byte flushes in one Append after
+    /// each group. At most 31 pending bits after a flush ; groups : states up to 26 bits, LL + ML up to 31 (a block holds
+    /// 128 KB at most), OF up to 24 (window 16 MB) : BwAcc stays below 2^63.
+    /// </summary>
+    local procedure EncodeSeqStream(StateLL: Integer; StateOF: Integer; StateML: Integer; RleLL: Boolean; RleOF: Boolean; RleML: Boolean)
+    var
+        BwMul: BigInteger;
+        N: Integer;
+        LLC: Integer;
+        OFC: Integer;
+        MLC: Integer;
+        NB: Integer;
+        NbOF: Integer;
+        NbML: Integer;
+        QLL: Integer;
+        QOF: Integer;
+        QML: Integer;
+        AnyRle: Boolean;
+    begin
+        AnyRle := RleLL or RleOF or RleML;
+        BwMul := Pow2B[BwCount + 1];
         for N := NbSeq - 1 downto 1 do begin
-            // FSE symbols OF (slot 2), ML (slot 3), LL (slot 1) : <= 26 bits + 15 pending ; in one add when no slot is RLE
-            if RleOF or RleML or RleLL then begin
+            // code cells : LLC = LL code + 1, OFC = 64 + OF code + 1, MLC = 128 + ML code + 1 (DeltaNbBits / DeltaFindState)
+            LLC := SeqLLCode[N] + 1;
+            OFC := SeqOFCode[N] + 65;
+            MLC := SeqMLCode[N] + 129;
+            // FSE symbols OF (slot 2), ML (slot 3), LL (slot 1) : <= 26 bits ; in one add when no slot is RLE
+            if AnyRle then begin
                 if not RleOF then begin
-                    Idx := 64 + SeqOFCode[N] + 1;
-                    NB := (StateOF + DeltaNbBits[Idx]) div 65536;
-                    BwAcc += (StateOF mod Pow2B[NB + 1]) * Pow2B[BwCount + 1];
-                    BwCount += NB;
-                    StateOF := CState[512 + StateOF div Pow2B[NB + 1] + DeltaFindState[Idx] + 1];
+                    NB := (StateOF + DeltaNbBits[OFC]) div 65536;
+                    QOF := StateOF div Pow2I[NB + 1];
+                    BwAcc += (StateOF - QOF * Pow2I[NB + 1]) * BwMul;
+                    BwMul *= Pow2I[NB + 1];
+                    StateOF := CState[512 + QOF + DeltaFindState[OFC] + 1];
                 end;
                 if not RleML then begin
-                    Idx := 128 + SeqMLCode[N] + 1;
-                    NB := (StateML + DeltaNbBits[Idx]) div 65536;
-                    BwAcc += (StateML mod Pow2B[NB + 1]) * Pow2B[BwCount + 1];
-                    BwCount += NB;
-                    StateML := CState[1024 + StateML div Pow2B[NB + 1] + DeltaFindState[Idx] + 1];
+                    NB := (StateML + DeltaNbBits[MLC]) div 65536;
+                    QML := StateML div Pow2I[NB + 1];
+                    BwAcc += (StateML - QML * Pow2I[NB + 1]) * BwMul;
+                    BwMul *= Pow2I[NB + 1];
+                    StateML := CState[1024 + QML + DeltaFindState[MLC] + 1];
                 end;
                 if not RleLL then begin
-                    Idx := SeqLLCode[N] + 1;
-                    NB := (StateLL + DeltaNbBits[Idx]) div 65536;
-                    BwAcc += (StateLL mod Pow2B[NB + 1]) * Pow2B[BwCount + 1];
-                    BwCount += NB;
-                    StateLL := CState[StateLL div Pow2B[NB + 1] + DeltaFindState[Idx] + 1];
+                    NB := (StateLL + DeltaNbBits[LLC]) div 65536;
+                    QLL := StateLL div Pow2I[NB + 1];
+                    BwAcc += (StateLL - QLL * Pow2I[NB + 1]) * BwMul;
+                    BwMul *= Pow2I[NB + 1];
+                    StateLL := CState[QLL + DeltaFindState[LLC] + 1];
                 end;
             end else begin
-                NbOF := (StateOF + DeltaNbBits[64 + SeqOFCode[N] + 1]) div 65536;
-                NbML := (StateML + DeltaNbBits[128 + SeqMLCode[N] + 1]) div 65536;
-                NB := (StateLL + DeltaNbBits[SeqLLCode[N] + 1]) div 65536;
-                BwAcc += ((StateOF mod Pow2B[NbOF + 1]) + ((StateML mod Pow2B[NbML + 1]) + (StateLL mod Pow2B[NB + 1]) * Pow2B[NbML + 1]) *
-                    Pow2B[NbOF + 1]) * Pow2B[BwCount + 1];
-                BwCount += NbOF + NbML + NB;
-                StateOF := CState[512 + StateOF div Pow2B[NbOF + 1] + DeltaFindState[64 + SeqOFCode[N] + 1] + 1];
-                StateML := CState[1024 + StateML div Pow2B[NbML + 1] + DeltaFindState[128 + SeqMLCode[N] + 1] + 1];
-                StateLL := CState[StateLL div Pow2B[NB + 1] + DeltaFindState[SeqLLCode[N] + 1] + 1];
+                NbOF := (StateOF + DeltaNbBits[OFC]) div 65536;
+                NbML := (StateML + DeltaNbBits[MLC]) div 65536;
+                NB := (StateLL + DeltaNbBits[LLC]) div 65536;
+                QOF := StateOF div Pow2I[NbOF + 1];
+                QML := StateML div Pow2I[NbML + 1];
+                QLL := StateLL div Pow2I[NB + 1];
+                BwAcc += ((StateOF - QOF * Pow2I[NbOF + 1]) + ((StateML - QML * Pow2I[NbML + 1]) + (StateLL - QLL * Pow2I[NB + 1]) * Pow2I[NbML + 1]) *
+                    Pow2I[NbOF + 1]) * BwMul;
+                BwMul *= Pow2I[NbOF + NbML + NB + 1];
+                StateOF := CState[512 + QOF + DeltaFindState[OFC] + 1];
+                StateML := CState[1024 + QML + DeltaFindState[MLC] + 1];
+                StateLL := CState[QLL + DeltaFindState[LLC] + 1];
             end;
-            while BwCount >= 16 do begin
-                BlockTB.Append(PairTbl[BwAcc mod 65536 + 1]);
-                BwAcc := BwAcc div 65536;
-                BwCount -= 16;
+            if BwMul >= 4294967296L then begin
+                BlockTB.Append(PairTbl[BwAcc mod 65536 + 1] + PairTbl[(BwAcc div 65536) mod 65536 + 1]);
+                BwAcc := BwAcc div 4294967296L;
+                BwMul := BwMul div 4294967296L;
             end;
-            // extra bits LL (<= 16) + ML (<= 16) in one add, then OF (<= 31) : each <= 32 bits + 15 pending < 2^63
-            NB := LLBits[SeqLLCode[N] + 1];
-            BwAcc += ((SeqLL[N] mod Pow2B[NB + 1]) + ((SeqML[N] - 3) mod Pow2B[MLBits[SeqMLCode[N] + 1] + 1]) * Pow2B[NB + 1]) * Pow2B[BwCount + 1];
-            BwCount += NB + MLBits[SeqMLCode[N] + 1];
-            while BwCount >= 16 do begin
-                BlockTB.Append(PairTbl[BwAcc mod 65536 + 1]);
-                BwAcc := BwAcc div 65536;
-                BwCount -= 16;
+            // extra bits LL then ML in one add : value - baseline = value mod 2^bits (ML baseline counts the 3)
+            BwAcc += ((SeqLL[N] - LLBase[LLC]) + (SeqML[N] - MLBase[MLC - 128]) * Pow2B[LLBits[LLC] + 1]) * BwMul;
+            BwMul *= Pow2B[LLBits[LLC] + MLBits[MLC - 128] + 1];
+            if BwMul >= 4294967296L then begin
+                BlockTB.Append(PairTbl[BwAcc mod 65536 + 1] + PairTbl[(BwAcc div 65536) mod 65536 + 1]);
+                BwAcc := BwAcc div 4294967296L;
+                BwMul := BwMul div 4294967296L;
             end;
-            BwAcc += (SeqOfv[N] - Pow2B[SeqOFCode[N] + 1]) * Pow2B[BwCount + 1]; // code = highbit(value) : value mod 2^code = value - 2^code
-            BwCount += SeqOFCode[N];
-            while BwCount >= 16 do begin
-                BlockTB.Append(PairTbl[BwAcc mod 65536 + 1]);
-                BwAcc := BwAcc div 65536;
-                BwCount -= 16;
+            // OF extra bits : code = highbit(value) : value mod 2^code = value - 2^code
+            BwAcc += (SeqOfv[N] - Pow2B[OFC - 64]) * BwMul;
+            BwMul *= Pow2B[OFC - 64];
+            if BwMul >= 4294967296L then begin
+                BlockTB.Append(PairTbl[BwAcc mod 65536 + 1] + PairTbl[(BwAcc div 65536) mod 65536 + 1]);
+                BwAcc := BwAcc div 4294967296L;
+                BwMul := BwMul div 4294967296L;
             end;
         end;
+        // back to BwCount (< 16 pending bits) for AddBits
+        while BwMul >= 65536 do begin
+            BlockTB.Append(PairTbl[BwAcc mod 65536 + 1]);
+            BwAcc := BwAcc div 65536;
+            BwMul := BwMul div 65536;
+        end;
+        BwCount := BwMul;
+        BwCount := HighBit(BwCount);
         if not RleML then
             FseFlushState(3, StateML);
         if not RleOF then
@@ -3495,7 +3678,6 @@ codeunit 51150 "TOO ZSTD Data Compression"
     #region Compress : FSE (stage 2)
     /// <summary>
     /// HistCount[S + 1] (Total) -> NormCount[S + 1] summing to 2^TableLog ; rare symbols get -1 ("less than 1", one cell).
-    /// ponytail: simple rounding + fix-up on the largest symbols ; zstd's cost-aware normalization if stage 5 shows a ratio gap.
     /// </summary>
     local procedure NormalizeCounts(MaxSymbol: Integer; TableLog: Integer; Total: Integer)
     var
